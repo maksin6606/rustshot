@@ -732,7 +732,7 @@ impl App {
         if self.overlay.is_some() || self.sizing.is_some() {
             return;
         }
-        match capture::capture_cursor_monitor() {
+        match capture::capture_virtual_desktop() {
             Ok(shot) => {
                 log(format!(
                     "снимок {}x{} scale={} rect=({},{} {}x{})",
@@ -784,7 +784,13 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.hidden = false;
             let shot = self.sizing.take().unwrap().0;
-            self.overlay = Some(overlay::Overlay::new(shot.image, shot.rect, shot.scale));
+            let ppp = ctx.pixels_per_point();
+            self.overlay = Some(overlay::Overlay::new(
+                shot.image,
+                shot.rect,
+                shot.cursor_mon,
+                ppp,
+            ));
             self.focus_tries = 6;
             return true;
         }
@@ -803,7 +809,13 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.hidden = false;
             let shot = self.sizing.take().unwrap().0;
-            self.overlay = Some(overlay::Overlay::new(shot.image, shot.rect, shot.scale));
+            let ppp = ctx.pixels_per_point();
+            self.overlay = Some(overlay::Overlay::new(
+                shot.image,
+                shot.rect,
+                shot.cursor_mon,
+                ppp,
+            ));
             self.focus_tries = 6;
             return true;
         }

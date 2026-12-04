@@ -7,7 +7,10 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhysRect {
@@ -18,12 +21,14 @@ pub struct PhysRect {
 }
 
 pub struct ScreenShot {
-    /// Пиксели снятого монитора (RGBA).
+    /// Пиксели снятой области (RGBA).
     pub image: RgbaImage,
-    /// Прямоугольник монитора в физических координатах рабочего стола.
+    /// Прямоугольник снятой области в физических координатах рабочего стола.
     pub rect: PhysRect,
-    /// DPI-масштаб монитора (1.0 = 100%, 1.5 = 150%).
+    /// DPI-масштаб монитора под курсором (1.0 = 100%, 1.5 = 150%).
     pub scale: f32,
+    /// Монитор, на котором был курсор в момент снимка.
+    pub cursor_mon: PhysRect,
 }
 
 /// Определяет монитор, на котором курсор: его физический прямоугольник и DPI-масштаб.
@@ -55,7 +60,39 @@ pub unsafe fn monitor_under_cursor() -> (PhysRect, f32) {
     (rect, scale)
 }
 
-/// Снимает весь монитор, на котором сейчас курсор.
+/// Прямоугольник всего рабочего стола (объединение всех мониторов).
+/// Может начинаться с отрицательных координат, если монитор стоит слева/сверху.
+pub fn virtual_screen_rect() -> PhysRect {
+    unsafe {
+        PhysRect {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            w: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            h: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+/// Снимает весь рабочий стол целиком — все мониторы одним полотном.
+/// Так одно выделение может тянуться через оба экрана.
+pub fn capture_virtual_desktop() -> Result<ScreenShot, String> {
+    unsafe {
+        let (cursor_mon, scale) = monitor_under_cursor();
+        let rect = virtual_screen_rect();
+        if rect.w <= 0 || rect.h <= 0 {
+            return Err(format!("плохой прямоугольник рабочего стола: {:?}", rect));
+        }
+        let img = capture_rect(rect.x, rect.y, rect.w, rect.h)?;
+        Ok(ScreenShot {
+            image: img,
+            rect,
+            scale,
+            cursor_mon,
+        })
+    }
+}
+
+/// Снимает весь монитор, на котором сейчас курсор (для тестового бинаря).
 pub fn capture_cursor_monitor() -> Result<ScreenShot, String> {
     unsafe {
         let (rect, scale) = monitor_under_cursor();
@@ -67,6 +104,7 @@ pub fn capture_cursor_monitor() -> Result<ScreenShot, String> {
             image: img,
             rect,
             scale,
+            cursor_mon: rect,
         })
     }
 }

@@ -120,6 +120,8 @@ pub struct Overlay {
     pub base: RgbaImage,
     pub rect: PhysRect,
     pub scale: f32,
+    /// Монитор под курсором в момент снимка — к нему привязываем тулбар и подсказки.
+    pub focus_mon: PhysRect,
 
     sel: Option<egui::Rect>,
     shapes: Vec<Shape>,
@@ -143,11 +145,12 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(base: RgbaImage, rect: PhysRect, scale: f32) -> Self {
+    pub fn new(base: RgbaImage, rect: PhysRect, focus_mon: PhysRect, scale: f32) -> Self {
         Self {
             base,
             rect,
             scale,
+            focus_mon,
             sel: None,
             shapes: Vec::new(),
             redo: Vec::new(),
@@ -176,6 +179,20 @@ impl Overlay {
 
     fn to_pts(&self, p: Pt) -> egui::Pos2 {
         egui::pos2(p.x / self.scale, p.y / self.scale)
+    }
+
+    /// Монитор под курсором в координатах окна (относительно снимка).
+    /// Границы могут быть отрицательными — это нормально.
+    fn focus_monitor_rect(&self) -> egui::Rect {
+        let x = (self.focus_mon.x - self.rect.x) as f32 / self.scale;
+        let y = (self.focus_mon.y - self.rect.y) as f32 / self.scale;
+        egui::Rect::from_min_size(
+            egui::pos2(x, y),
+            egui::vec2(
+                self.focus_mon.w as f32 / self.scale,
+                self.focus_mon.h as f32 / self.scale,
+            ),
+        )
     }
 
     fn hit_tol(&self) -> f32 {
@@ -774,9 +791,10 @@ impl Overlay {
                             egui::FontId::proportional(15.0),
                             egui::Color32::WHITE,
                         );
+                        let fm = self.focus_monitor_rect();
                         let pos = egui::pos2(
-                            screen.center().x - galley.size().x / 2.0,
-                            screen.min.y + 40.0,
+                            fm.center().x - galley.size().x / 2.0,
+                            fm.min.y + 40.0,
                         );
                         let bg = egui::Rect::from_min_size(
                             pos - egui::vec2(12.0, 8.0),
@@ -928,9 +946,10 @@ impl Overlay {
                         egui::Color32::WHITE,
                     )
                 });
+                let fm = self.focus_monitor_rect();
                 let pos = egui::pos2(
-                    screen.center().x - galley.size().x / 2.0,
-                    screen.max.y - 80.0,
+                    fm.center().x - galley.size().x / 2.0,
+                    fm.max.y - 80.0,
                 );
                 let bg = egui::Rect::from_min_size(
                     pos - egui::vec2(14.0, 9.0),
@@ -968,9 +987,16 @@ impl Overlay {
         let show_colors =
             self.selected.is_some() || !matches!(self.tool, Tool::Select | Tool::Blur);
         let show_font = sel_text || self.tool == Tool::Text;
+        let screen = ctx.content_rect();
+        let fm = self.focus_monitor_rect();
+        // сдвигаем «низ по центру» с центра всего полотна на центр монитора с курсором
+        let anchor_shift = egui::vec2(
+            fm.center().x - screen.center().x,
+            fm.max.y - screen.max.y - 24.0,
+        );
         let resp = egui::Area::new(egui::Id::new("rustshot-toolbar"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, anchor_shift)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(26, 26, 31))
