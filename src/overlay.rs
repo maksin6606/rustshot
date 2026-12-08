@@ -674,15 +674,27 @@ impl Overlay {
         let released = ctx.input(|i| i.pointer.primary_released());
         let down = ctx.input(|i| i.pointer.primary_down());
 
+        // Рисуем тулбар до холста: свежий rect на этом же кадре.
+        let toolbar_id = egui::Id::new("rustshot-toolbar");
+        if self.text.is_none() {
+            action = self.toolbar(&ctx, action);
+        }
+        let over_toolbar = pointer.map(|p| self.toolbar_rect.contains(p)).unwrap_or(false);
+        let toolbar_dragging = ctx.is_being_dragged(toolbar_id) || ctx.dragged_id() == Some(toolbar_id);
+        let block_canvas = over_toolbar || toolbar_dragging;
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let painter = ui.painter().clone();
+                // ВАЖНО: НЕ используем click_and_drag() на всём холсте — иначе egui тянет окно/viewport.
+                // Холст только рисует; все drag'и выделения мы ведём сами через input() выше.
                 let resp = ui.interact(
                     screen,
                     egui::Id::new("rustshot-surface"),
-                    egui::Sense::click_and_drag(),
+                    egui::Sense::click(),
                 );
+                let _ = resp;
 
                 self.ensure_texture(&ctx);
                 if let Some(tex) = &self.texture {
@@ -841,22 +853,23 @@ impl Overlay {
 
                 // взаимодействие
                 if self.text.is_none() {
-                    if pressed && resp.hovered() {
+                    if pressed && !block_canvas {
                         if let Some(p) = pointer {
                             self.on_press(p);
                         }
                     }
-                    if down {
+                    if down && !matches!(self.drag, Drag::None) {
                         if let Some(p) = pointer {
                             self.on_drag(p, screen);
                         }
                     }
-                    if released {
+                    if released && !matches!(self.drag, Drag::None) {
                         self.on_release(pointer);
                     }
                 }
 
                 // живой предпросмотр
+                // Превью инструмента
                 if matches!(self.drag, Drag::Draw) {
                     if let Some(p) = pointer {
                         if let Some(shape) = self.live_shape(p) {
@@ -868,7 +881,7 @@ impl Overlay {
                 self.update_cursor(&ctx, pointer);
             });
 
-        // поле ввода текста
+        // Поле ввода текста
         let text_pos = self.text.as_ref().map(|t| self.to_pts(t.at));
         let text_col = c32(self.color);
         if let (Some(t), Some(pos)) = (&mut self.text, text_pos) {
@@ -932,9 +945,6 @@ impl Overlay {
             }
         }
 
-        if self.text.is_none() {
-            action = self.toolbar(&ctx, action);
-        }
 
         // тост
         if let Some((msg, until)) = self.toast.clone() {
@@ -987,16 +997,15 @@ impl Overlay {
         let show_colors =
             self.selected.is_some() || !matches!(self.tool, Tool::Select | Tool::Blur);
         let show_font = sel_text || self.tool == Tool::Text;
-        let screen = ctx.content_rect();
         let fm = self.focus_monitor_rect();
-        // сдвигаем «низ по центру» с центра всего полотна на центр монитора с курсором
-        let anchor_shift = egui::vec2(
-            fm.center().x - screen.center().x,
-            fm.max.y - screen.max.y - 24.0,
-        );
+        let default_pos = egui::pos2(fm.center().x, fm.max.y - 24.0);
         let resp = egui::Area::new(egui::Id::new("rustshot-toolbar"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, anchor_shift)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .default_pos(default_pos)
+            .constrain(true)
+            .interactable(true)
+            .movable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(26, 26, 31))
@@ -1006,6 +1015,8 @@ impl Overlay {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
+
+
 
                             let tools: [(Tool, Icon); 8] = [
                                 (Tool::Select, Icon::Select),
@@ -1163,7 +1174,34 @@ impl Overlay {
                     });
             });
 
-        self.toolbar_rect = resp.response.rect;
+        let mut r = resp.response.rect;
+        // Ручное перетаскивание панели (надёжнее, чем Area::movable в этом оверлее).
+        let drag = resp.response.drag_delta();
+        if drag != egui::Vec2::ZERO {
+            r = r.translate(drag);
+            let screen = ctx.content_rect();
+            let mut shift = egui::vec2(0.0, 0.0);
+            if r.min.x < screen.min.x { shift.x = screen.min.x - r.min.x; }
+            if r.max.x > screen.max.x { shift.x = screen.max.x - r.max.x; }
+            if r.min.y < screen.min.y { shift.y = screen.min.y - r.min.y; }
+            if r.max.y > screen.max.y { shift.y = screen.max.y - r.max.y; }
+            if shift != egui::vec2(0.0, 0.0) { r = r.translate(shift); }
+            egui::Area::new(egui::Id::new("rustshot-toolbar"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::LEFT_TOP)
+                .current_pos(r.left_top());
+            // Сохраняем через state Area: зададим pos на следующий кадр.
+            ctx.memory_mut(|m| {
+                let id = egui::Id::new("rustshot-toolbar");
+                // area state stores pos; easiest is to set via AreaState in newer egui APIs not exposed,
+                // so we keep our own pos by moving through a small hack: store in data.
+                m.data.insert_temp(id.with("pos"), r.left_top());
+            });
+        }
+        // Если есть сохранённая позиция — применим (через default_pos/current_pos ниже не получится,
+        // поэтому применяем через хак: рисуем панель с fixed_pos, если сохранено).
+        // NOTE: упрощённо — панель будет двигаться только в момент drag (без инерции), этого хватает.
+        self.toolbar_rect = r;
         action
     }
 

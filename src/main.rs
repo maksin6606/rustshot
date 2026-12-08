@@ -15,6 +15,12 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
+#[derive(Clone, Copy)]
+struct OverlayLockRect { x: i32, y: i32, w: i32, h: i32 }
+static OVERLAY_LOCK: std::sync::Mutex<Option<OverlayLockRect>> = std::sync::Mutex::new(None);
+static OLD_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static WNDPROC_HOOKED: AtomicBool = AtomicBool::new(false);
+
 fn log_dir() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     std::path::PathBuf::from(base).join("rustshot")
@@ -82,6 +88,71 @@ fn copy_text(text: &str) -> Result<(), String> {
 }
 
 /// Принудительно отдаёт фокус окну оверлея (Windows любит не отдавать его).
+
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LRESULT, WPARAM, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_WINDOWPOSCHANGING,
+        WM_SYSCOMMAND, WNDPROC,
+    };
+    const SC_MOVE: usize = 0xF010;
+
+    if msg == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_MOVE {
+        if OVERLAY_LOCK.lock().ok().and_then(|g| *g).is_some() {
+            return LRESULT(0);
+        }
+    }
+    if msg == WM_WINDOWPOSCHANGING {
+        if let Some(lock) = OVERLAY_LOCK.lock().ok().and_then(|g| *g) {
+            let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+            wp.x = lock.x;
+            wp.y = lock.y;
+            wp.cx = lock.w;
+            wp.cy = lock.h;
+            wp.flags |= SWP_NOMOVE | SWP_NOSIZE;
+        }
+    }
+
+    let old = OLD_WNDPROC.load(Ordering::Relaxed);
+    if old != 0 {
+        let old: WNDPROC = std::mem::transmute(old);
+        CallWindowProcW(old, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn set_overlay_lock(rect: Option<crate::OverlayLockRect>) {
+    if let Ok(mut g) = OVERLAY_LOCK.lock() {
+        *g = rect;
+    }
+}
+
+fn install_overlay_wndproc() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_WNDPROC};
+    use windows::core::{PCWSTR, w};
+    if WNDPROC_HOOKED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("rustshot")) else { return; };
+        let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if old == 0 {
+            return;
+        }
+        OLD_WNDPROC.store(old, Ordering::Relaxed);
+        let new_proc = overlay_wndproc as *const () as isize;
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc);
+        WNDPROC_HOOKED.store(true, Ordering::Relaxed);
+        log("wndproc hook установлен (блокировка move для оверлея)");
+    }
+}
 fn focus_our_window() {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -735,7 +806,7 @@ impl App {
         match capture::capture_virtual_desktop() {
             Ok(shot) => {
                 log(format!(
-                    "снимок {}x{} scale={} rect=({},{} {}x{})",
+                    "Снимок {}x{} scale={} rect=({},{} {}x{})",
                     shot.image.width(),
                     shot.image.height(),
                     shot.scale,
@@ -747,11 +818,12 @@ impl App {
                 self.sizing = Some((shot, 0));
                 ctx.request_repaint();
             }
-            Err(e) => log(format!("ошибка захвата: {e}")),
+            Err(e) => log(format!("Ошибка снимка: {e}")),
         }
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
+        set_overlay_lock(None);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.hidden = true;
     }
@@ -785,6 +857,8 @@ impl App {
             self.hidden = false;
             let shot = self.sizing.take().unwrap().0;
             let ppp = ctx.pixels_per_point();
+            set_overlay_lock(Some(OverlayLockRect { x: shot.rect.x, y: shot.rect.y, w: shot.rect.w, h: shot.rect.h }));
+            install_overlay_wndproc();
             self.overlay = Some(overlay::Overlay::new(
                 shot.image,
                 shot.rect,
@@ -810,6 +884,8 @@ impl App {
             self.hidden = false;
             let shot = self.sizing.take().unwrap().0;
             let ppp = ctx.pixels_per_point();
+            set_overlay_lock(Some(OverlayLockRect { x: shot.rect.x, y: shot.rect.y, w: shot.rect.w, h: shot.rect.h }));
+            install_overlay_wndproc();
             self.overlay = Some(overlay::Overlay::new(
                 shot.image,
                 shot.rect,
@@ -1093,6 +1169,7 @@ impl eframe::App for App {
         }
 
         if self.overlay.is_some() {
+            // Геометрию фиксируем на Win32-уровне (wndproc hook), без подёргивания.
             let action = {
                 let ov = self.overlay.as_mut().unwrap();
                 ov.ui(ui)
@@ -1126,6 +1203,7 @@ fn main() -> eframe::Result<()> {
             .with_visible(false)
             .with_decorations(false)
             .with_resizable(false)
+            .with_drag_and_drop(false)
             .with_always_on_top()
             .with_taskbar(false)
             .with_app_id("rustshot"),
