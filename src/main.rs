@@ -196,32 +196,64 @@ fn config_path() -> std::path::PathBuf {
     log_dir().join("config.txt")
 }
 
-/// Читает `hotkey=...` из config.txt. Формат — строка, которую понимает
-/// `global_hotkey::HotKey` (например `control+alt+KeyS`).
-fn load_saved_hotkey() -> Option<String> {
-    let text = std::fs::read_to_string(config_path()).ok()?;
+#[derive(Clone, Debug)]
+struct AppConfig {
+    hotkey: Option<String>,
+    pipette_format: overlay::PipetteFormat,
+    toolbar_offset: egui::Vec2,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: None,
+            pipette_format: overlay::PipetteFormat::HexUpper,
+            toolbar_offset: egui::vec2(0.0, -24.0),
+        }
+    }
+}
+
+fn load_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    let Ok(text) = std::fs::read_to_string(config_path()) else { return cfg; };
     for line in text.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("hotkey") {
-            let rest = rest.trim_start();
-            if let Some(value) = rest.strip_prefix('=') {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "hotkey" if !v.is_empty() => cfg.hotkey = Some(v.to_string()),
+                "pipette_format" => cfg.pipette_format = overlay::PipetteFormat::from_str(v),
+                "toolbar_offset" => {
+                    if let Some((x, y)) = v.split_once(',') {
+                        if let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+                            if x.is_finite() && y.is_finite() {
+                                cfg.toolbar_offset = egui::vec2(x, y);
+                            }
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
-    None
+    cfg
 }
 
-fn save_hotkey(hk: HotKey) {
+fn save_config(
+    hotkey: Option<HotKey>,
+    pipette_format: overlay::PipetteFormat,
+    toolbar_offset: egui::Vec2,
+) {
     let dir = log_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(
-        dir.join("config.txt"),
-        format!("hotkey={}\n", hk.into_string()),
-    );
+    let mut out = String::new();
+    if let Some(hk) = hotkey {
+        out.push_str(&format!("hotkey={}\n", hk.into_string()));
+    }
+    out.push_str(&format!("pipette_format={}\n", pipette_format.as_str()));
+    out.push_str(&format!("toolbar_offset={:.1},{:.1}\n", toolbar_offset.x, toolbar_offset.y));
+    let _ = std::fs::write(config_path(), out);
 }
 
 fn code_label(code: Code) -> String {
@@ -417,6 +449,8 @@ struct App {
     capturing: bool,
     autostart_on: bool,
     hotkey_err: Option<String>,
+    pipette_format: overlay::PipetteFormat,
+    toolbar_offset: egui::Vec2,
     focus_tries: u8,
     save_pending: bool,
     first_frame_done: bool,
@@ -436,9 +470,14 @@ impl App {
         let settings_req = Arc::new(AtomicBool::new(false));
 
         // глобальный хоткей: сначала из config.txt, иначе Ctrl+Shift+S → Ctrl+Alt+S → Ctrl+Shift+PrtScr
+        let cfg = load_config();
+        let pipette_format = cfg.pipette_format;
+        let toolbar_offset = cfg.toolbar_offset;
+
+        // Hotkey: config first, then fallbacks.
         let mut hotkey_mgr = None;
         let mut hotkey = None;
-        let mut hotkey_label = String::from("не зарегистрирован");
+        let mut hotkey_label = String::from("not registered");
         match GlobalHotKeyManager::new() {
             Ok(mgr) => {
                 let defaults = [
@@ -450,10 +489,10 @@ impl App {
                     ),
                 ];
                 let mut candidates: Vec<HotKey> = Vec::new();
-                if let Some(saved) = load_saved_hotkey() {
+                if let Some(saved) = cfg.hotkey.as_deref() {
                     match saved.parse::<HotKey>() {
                         Ok(hk) => candidates.push(hk),
-                        Err(e) => log(format!("конфиг: не разобрал хоткей {saved:?}: {e}")),
+                        Err(e) => log(format!("config: bad hotkey {saved:?}: {e}")),
                     }
                 }
                 candidates.extend(defaults);
@@ -462,28 +501,33 @@ impl App {
                         Ok(()) => {
                             hotkey_label = format_hotkey(hk);
                             hotkey = Some(hk);
-                            log(format!("хоткей {} зарегистрирован", hk.into_string()));
+                            log(format!("hotkey {} registered", hk.into_string()));
                             break;
                         }
-                        Err(e) => log(format!("хоткей {} занят: {e}", hk.into_string())),
+                        Err(e) => {
+                            log(format!("hotkey {} busy: {e}", hk.into_string()));
+                        }
                     }
+                }
+                if hotkey.is_none() {
+                    log("no hotkey registered");
                 }
                 let flag = capture_req.clone();
                 std::thread::spawn(move || {
                     let rx = GlobalHotKeyEvent::receiver();
-                    while let Ok(ev) = rx.recv() {
-                        if ev.state == HotKeyState::Pressed {
-                            flag.store(true, Ordering::SeqCst);
-                            wake();
-                        }
+                    while let Ok(_ev) = rx.recv() {
+                        flag.store(true, Ordering::SeqCst);
+                        wake();
                     }
                 });
                 hotkey_mgr = Some(mgr);
             }
-            Err(e) => log(format!("GlobalHotKeyManager: {e}")),
+            Err(e) => {
+                let msg = format!("GlobalHotKeyManager failed: {e}");
+                log(&msg);
+            }
         }
 
-        // трей
         let mut tray = None;
         let autostart_item;
         let menu_cap;
@@ -580,6 +624,8 @@ impl App {
             capturing: false,
             autostart_on: autostart::is_enabled(),
             hotkey_err: None,
+            pipette_format,
+            toolbar_offset,
             focus_tries: 0,
             save_pending: false,
             first_frame_done: false,
@@ -639,7 +685,7 @@ impl App {
             Ok(()) => {
                 self.hotkey = Some(hk);
                 self.hotkey_label = format_hotkey(hk);
-                save_hotkey(hk);
+                save_config(Some(hk), self.pipette_format, self.toolbar_offset);
                 if let Some(item) = &self.menu_cap {
                     item.set_text(format!("Скриншот  ({})", self.hotkey_label));
                 }
@@ -715,11 +761,6 @@ impl App {
                         }
                     });
                 });
-                ui.label(
-                    egui::RichText::new("Скриншот, который объясняет.")
-                        .size(13.0)
-                        .weak(),
-                );
                 ui.add_space(16.0);
                 ui.label(egui::RichText::new("Глобальный хоткей").strong());
                 ui.add_space(6.0);
@@ -762,6 +803,29 @@ impl App {
                     .weak(),
                 );
                 ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.label(egui::RichText::new("?????? ???????").strong());
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut changed = false;
+                    for fmt in overlay::PipetteFormat::ALL {
+                        changed |= ui.radio_value(&mut self.pipette_format, fmt, fmt.label()).changed();
+                    }
+                    if changed {
+                        save_config(self.hotkey, self.pipette_format, self.toolbar_offset);
+                        if let Some(ov) = self.overlay.as_mut() {
+                            ov.set_pipette_format(self.pipette_format);
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("???? ?????????? ? ????? ??? ????? ???????? (I).")
+                        .size(12.0)
+                        .weak(),
+                );
+                ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
                 if ui
@@ -859,12 +923,15 @@ impl App {
             let ppp = ctx.pixels_per_point();
             set_overlay_lock(Some(OverlayLockRect { x: shot.rect.x, y: shot.rect.y, w: shot.rect.w, h: shot.rect.h }));
             install_overlay_wndproc();
-            self.overlay = Some(overlay::Overlay::new(
+            let mut ov = overlay::Overlay::new(
                 shot.image,
                 shot.rect,
                 shot.cursor_mon,
                 ppp,
-            ));
+            );
+            ov.set_pipette_format(self.pipette_format);
+            ov.toolbar_offset = self.toolbar_offset;
+            self.overlay = Some(ov);
             self.focus_tries = 6;
             return true;
         }
@@ -886,12 +953,15 @@ impl App {
             let ppp = ctx.pixels_per_point();
             set_overlay_lock(Some(OverlayLockRect { x: shot.rect.x, y: shot.rect.y, w: shot.rect.w, h: shot.rect.h }));
             install_overlay_wndproc();
-            self.overlay = Some(overlay::Overlay::new(
+            let mut ov = overlay::Overlay::new(
                 shot.image,
                 shot.rect,
                 shot.cursor_mon,
                 ppp,
-            ));
+            );
+            ov.set_pipette_format(self.pipette_format);
+            ov.toolbar_offset = self.toolbar_offset;
+            self.overlay = Some(ov);
             self.focus_tries = 6;
             return true;
         }
@@ -907,6 +977,14 @@ impl App {
         *tries += 1;
         ctx.request_repaint();
         false
+    }
+
+    /// Запоминает смещение тулбара перед закрытием оверлея.
+    fn remember_toolbar_offset(&mut self) {
+        if let Some(ov) = self.overlay.as_ref() {
+            self.toolbar_offset = ov.toolbar_offset;
+            save_config(self.hotkey, self.pipette_format, self.toolbar_offset);
+        }
     }
 
     fn finish(&mut self, ctx: &egui::Context, action: overlay::Action) {
@@ -970,6 +1048,7 @@ impl App {
             overlay::Action::None => return,
         }
 
+        self.remember_toolbar_offset();
         self.overlay = None;
         self.hide_window(ctx);
     }
@@ -1032,6 +1111,7 @@ impl App {
             Ok(()) => {
                 log(format!("сохранено {}", path.display()));
                 let _ = copy_image(&img);
+                self.remember_toolbar_offset();
                 self.overlay = None;
                 self.hide_window(ctx);
             }
@@ -1168,15 +1248,26 @@ impl eframe::App for App {
             return;
         }
 
-        if self.overlay.is_some() {
-            // Геометрию фиксируем на Win32-уровне (wndproc hook), без подёргивания.
+                if self.overlay.is_some() {
             let action = {
                 let ov = self.overlay.as_mut().unwrap();
                 ov.ui(ui)
             };
+            if let Some(text) = self.overlay.as_mut().and_then(|ov| ov.take_pending_copy_text()) {
+                match copy_text(&text) {
+                    Ok(()) => log(format!("pipette copied: {text}")),
+                    Err(e) => {
+                        log(format!("pipette copy error: {e}"));
+                        if let Some(ov) = self.overlay.as_mut() {
+                            ov.set_toast(&ctx, e);
+                        }
+                    }
+                }
+            }
             match action {
                 overlay::Action::None => {}
                 overlay::Action::Cancel => {
+                    self.remember_toolbar_offset();
                     self.overlay = None;
                     self.hide_window(&ctx);
                 }

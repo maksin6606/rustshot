@@ -26,6 +26,7 @@ pub enum Tool {
     Marker,
     Blur,
     Text,
+    Pipette,
 }
 
 impl Tool {
@@ -39,8 +40,96 @@ impl Tool {
             Tool::Marker => "Маркер",
             Tool::Blur => "Размытие",
             Tool::Text => "Текст",
+            Tool::Pipette => "Пипетка",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipetteFormat {
+    HexUpper,
+    HexLower,
+    RgbFunc,
+    RgbCsv,
+    Hsl,
+}
+
+impl Default for PipetteFormat {
+    fn default() -> Self { PipetteFormat::HexUpper }
+}
+
+impl PipetteFormat {
+    pub const ALL: [PipetteFormat; 5] = [
+        PipetteFormat::HexUpper,
+        PipetteFormat::HexLower,
+        PipetteFormat::RgbFunc,
+        PipetteFormat::RgbCsv,
+        PipetteFormat::Hsl,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PipetteFormat::HexUpper => "hex",
+            PipetteFormat::HexLower => "hex_lower",
+            PipetteFormat::RgbFunc => "rgb",
+            PipetteFormat::RgbCsv => "rgb_csv",
+            PipetteFormat::Hsl => "hsl",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hex_lower" | "lower_hex" => PipetteFormat::HexLower,
+            "rgb" | "rgb_func" => PipetteFormat::RgbFunc,
+            "rgb_csv" | "csv" => PipetteFormat::RgbCsv,
+            "hsl" => PipetteFormat::Hsl,
+            _ => PipetteFormat::HexUpper,
+        }
+    }
+    pub fn format(self, c: [u8; 4]) -> String {
+        match self {
+            PipetteFormat::HexUpper => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+            PipetteFormat::HexLower => format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
+            PipetteFormat::RgbFunc => format!("rgb({}, {}, {})", c[0], c[1], c[2]),
+            PipetteFormat::RgbCsv => format!("{}, {}, {}", c[0], c[1], c[2]),
+            PipetteFormat::Hsl => {
+                let (h, s, l) = rgb_to_hsl(c[0], c[1], c[2]);
+                format!("hsl({}, {}%, {}%)", h, s, l)
+            }
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PipetteFormat::HexUpper => "#RRGGBB",
+            PipetteFormat::HexLower => "#rrggbb",
+            PipetteFormat::RgbFunc => "rgb(r, g, b)",
+            PipetteFormat::RgbCsv => "R, G, B",
+            PipetteFormat::Hsl => "hsl(h, s%, l%)",
+        }
+    }
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 0.00001 {
+        return (0, 0, (l * 100.0).round() as u8);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let mut h = if (max - rf).abs() < 0.00001 {
+        ((gf - bf) / d) % 6.0
+    } else if (max - gf).abs() < 0.00001 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 { h += 360.0; }
+    (h.round() as u16 % 360, (s * 100.0).round().clamp(0.0, 100.0) as u8, (l * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +144,10 @@ pub enum Action {
 pub struct TextEditState {
     pub at: Pt,
     pub text: String,
+    pub size: f32,
+    pub color: annotate::Color,
     pub first_frame: bool,
+    pub original_index: Option<usize>,
 }
 
 /// Какой край/угол выделения тянут мышью.
@@ -82,6 +174,7 @@ enum Icon {
     Marker,
     Blur,
     Text,
+    Pipette,
     Undo,
     Redo,
     Ocr,
@@ -120,7 +213,7 @@ pub struct Overlay {
     pub base: RgbaImage,
     pub rect: PhysRect,
     pub scale: f32,
-    /// Монитор под курсором в момент снимка — к нему привязываем тулбар и подсказки.
+    /// Монитор, где был курсор в момент захвата — на нём держим тулбар и шорткаты.
     pub focus_mon: PhysRect,
 
     sel: Option<egui::Rect>,
@@ -128,8 +221,11 @@ pub struct Overlay {
     redo: Vec<Shape>,
     tool: Tool,
     color: annotate::Color,
-    /// множитель размера нового текста
+    /// Множитель размера нового текста
     text_scale: f32,
+    /// Множитель толщины линий
+    stroke_scale: f32,
+    pipette_format: PipetteFormat,
     /// индекс выбранной фигуры в `shapes`
     selected: Option<usize>,
 
@@ -138,14 +234,19 @@ pub struct Overlay {
     pen: Vec<Pt>,
 
     text: Option<TextEditState>,
+    editing_text_idx: Option<usize>,
     toast: Option<(String, f64)>,
+    pending_copy_text: Option<String>,
+    /// Смещение тулбара относительно нижнего центра монитора с курсором.
+    /// Сохраняется между запусками и переносится на другой монитор вместе с ним.
+    pub toolbar_offset: egui::Vec2,
     dirty: bool,
     texture: Option<egui::TextureHandle>,
     toolbar_rect: egui::Rect,
 }
 
 impl Overlay {
-    pub fn new(base: RgbaImage, rect: PhysRect, focus_mon: PhysRect, scale: f32) -> Self {
+        pub fn new(base: RgbaImage, rect: PhysRect, focus_mon: PhysRect, scale: f32) -> Self {
         Self {
             base,
             rect,
@@ -154,15 +255,20 @@ impl Overlay {
             sel: None,
             shapes: Vec::new(),
             redo: Vec::new(),
-            tool: Tool::Select,
-            color: annotate::RED,
+            tool: Tool::Rect,
+            color: annotate::PALETTE[0],
             text_scale: 1.0,
+            stroke_scale: 1.0,
+            pipette_format: PipetteFormat::HexUpper,
             selected: None,
             drag: Drag::None,
             draw_start: None,
             pen: Vec::new(),
             text: None,
+            editing_text_idx: None,
             toast: None,
+            pending_copy_text: None,
+            toolbar_offset: egui::vec2(0.0, -24.0),
             dirty: true,
             texture: None,
             toolbar_rect: egui::Rect::NOTHING,
@@ -224,37 +330,19 @@ impl Overlay {
     fn live_shape(&self, pointer: egui::Pos2) -> Option<Shape> {
         let start = self.draw_start?;
         let end = self.to_img(pointer);
+        let w = annotate::stroke_width_for(self.base.height(), self.stroke_scale);
         Some(match self.tool {
-            Tool::Arrow => Shape::Arrow {
-                a: start,
-                b: end,
-                color: self.color,
-            },
-            Tool::Rect => Shape::Rect {
-                a: start,
-                b: end,
-                color: self.color,
-            },
-            Tool::Ellipse => Shape::Ellipse {
-                a: start,
-                b: end,
-                color: self.color,
-            },
-            Tool::Marker => Shape::Marker {
-                a: start,
-                b: end,
-                color: self.color,
-            },
+            Tool::Arrow => Shape::Arrow { a: start, b: end, color: self.color, width: w },
+            Tool::Rect => Shape::Rect { a: start, b: end, color: self.color, width: w },
+            Tool::Ellipse => Shape::Ellipse { a: start, b: end, color: self.color, width: w },
+            Tool::Marker => Shape::Marker { a: start, b: end, color: self.color, width: (w * 1.4).max(2.0) },
             Tool::Blur => Shape::Blur { a: start, b: end },
             Tool::Pen => {
                 let mut points = self.pen.clone();
                 if points.last() != Some(&end) {
                     points.push(end);
                 }
-                Shape::Pen {
-                    points,
-                    color: self.color,
-                }
+                Shape::Pen { points, color: self.color, width: w }
             }
             _ => return None,
         })
@@ -266,14 +354,22 @@ impl Overlay {
 
     pub fn output_image(&self) -> Option<RgbaImage> {
         let sel = self.sel?;
-        let full = self.full_image();
-        Some(annotate::crop(
-            &full,
+        Some(annotate::render_crop(
+            &self.base,
+            &self.shapes,
             sel.min.x * self.scale,
             sel.min.y * self.scale,
             sel.width() * self.scale,
             sel.height() * self.scale,
         ))
+    }
+
+    pub fn take_pending_copy_text(&mut self) -> Option<String> {
+        self.pending_copy_text.take()
+    }
+
+    pub fn set_pipette_format(&mut self, f: PipetteFormat) {
+        self.pipette_format = f;
     }
 
     pub fn set_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
@@ -338,7 +434,30 @@ impl Overlay {
             if sel.contains(p) {
                 match self.tool {
                     Tool::Select => {
-                        self.selected = None;
+                        // double-click on text -> edit
+                        if let Some(idx) = self.shapes.iter().rposition(|s| matches!(s, Shape::Text { .. }) && s.hit(pi, tol)) {
+                            if self.selected == Some(idx) {
+                                if let Shape::Text { at, text, size, color } = self.shapes[idx].clone() {
+                                    self.editing_text_idx = Some(idx);
+                                    self.text = Some(TextEditState {
+                                        at,
+                                        text,
+                                        size,
+                                        color,
+                                        first_frame: true,
+                                        original_index: Some(idx),
+                                    });
+                                    self.shapes.remove(idx);
+                                    self.selected = None;
+                                    self.dirty = true;
+                                    self.drag = Drag::None;
+                                    return;
+                                }
+                            }
+                            self.selected = Some(idx);
+                        } else {
+                            self.selected = None;
+                        }
                         self.drag = Drag::Move {
                             start: sel,
                             grab: p,
@@ -348,8 +467,26 @@ impl Overlay {
                         self.text = Some(TextEditState {
                             at: self.to_img(p),
                             text: String::new(),
+                            size: annotate::text_size(self.base.height()) * self.text_scale,
+                            color: self.color,
                             first_frame: true,
+                            original_index: None,
                         });
+                        self.drag = Drag::None;
+                    }
+                    Tool::Pipette => {
+                        let px = self.to_img(p);
+                        let x = (px.x.round() as i32).clamp(0, self.base.width() as i32 - 1) as u32;
+                        let y = (px.y.round() as i32).clamp(0, self.base.height() as i32 - 1) as u32;
+                        let pxv = self.base.get_pixel(x, y).0;
+                        let c = [pxv[0], pxv[1], pxv[2], 255];
+                        self.color = c;
+                        if let Some(idx) = self.selected {
+                            if let Some(s) = self.shapes.get_mut(idx) { s.set_color(c); self.dirty = true; }
+                        }
+                        let txt = self.pipette_format.format(c);
+                        self.pending_copy_text = Some(txt.clone());
+                        self.toast = Some((format!("Цвет: {txt} (скопировано)"), 0.0));
                         self.drag = Drag::None;
                     }
                     _ => {
@@ -488,6 +625,8 @@ impl Overlay {
                                 match self.tool {
                                     Tool::Select => egui::CursorIcon::Grab,
                                     Tool::Text => egui::CursorIcon::Text,
+                                    Tool::Pipette => egui::CursorIcon::Crosshair,
+                                    Tool::Pipette => egui::CursorIcon::Crosshair,
                                     _ => egui::CursorIcon::Crosshair,
                                 }
                             } else {
@@ -526,7 +665,10 @@ impl Overlay {
     /// Живой предпросмотр фигуры прямо поверх картинки (не меняя текстуру).
     fn paint_preview(&self, painter: &egui::Painter, shape: &Shape) {
         let k = |p: Pt| egui::pos2(p.x / self.scale, p.y / self.scale);
-        let w = (annotate::stroke_width(self.base.height()) / self.scale).max(1.5);
+        let w = (match shape {
+            Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Ellipse { width, .. } | Shape::Pen { width, .. } | Shape::Marker { width, .. } => *width,
+            _ => annotate::stroke_width(self.base.height()),
+        } / self.scale).max(1.0);
         let col = shape.color().map(c32).unwrap_or(RED);
         let stroke = egui::Stroke::new(w, col);
         match shape {
@@ -578,7 +720,7 @@ impl Overlay {
                     painter.add(egui::Shape::line(pts, stroke));
                 }
             }
-            Shape::Marker { a, b, color } => {
+            Shape::Marker { a, b, color, .. } => {
                 let r = egui::Rect::from_two_pos(k(*a), k(*b));
                 let mut fill = c32(*color);
                 fill = egui::Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 90);
@@ -622,7 +764,7 @@ impl Overlay {
         let mut action = Action::None;
         let screen = ctx.content_rect();
 
-        let (esc, enter, undo, redo, del) = ctx.input(|i| {
+        let (esc, enter, undo, redo, del, copy_key, save_key, scroll_y) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Enter),
@@ -631,6 +773,9 @@ impl Overlay {
                     && (i.key_pressed(egui::Key::Y)
                         || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                i.modifiers.command && i.key_pressed(egui::Key::C),
+                i.modifiers.command && i.key_pressed(egui::Key::S),
+                i.smooth_scroll_delta.y,
             )
         });
 
@@ -669,6 +814,66 @@ impl Overlay {
             }
         }
 
+
+        let has_sel = self.sel.is_some();
+        if copy_key && self.text.is_none() && has_sel {
+            action = Action::Copy;
+        }
+        if save_key && self.text.is_none() && has_sel {
+            action = Action::Save;
+        }
+
+        // Хоткеи инструментов (когда не вводим текст)
+        if self.text.is_none() {
+            let (k_v, k_a, k_r, k_e, k_p, k_m, k_b, k_t, k_i) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::V),
+                    i.key_pressed(egui::Key::A),
+                    i.key_pressed(egui::Key::R),
+                    i.key_pressed(egui::Key::E),
+                    i.key_pressed(egui::Key::P),
+                    i.key_pressed(egui::Key::M),
+                    i.key_pressed(egui::Key::B),
+                    i.key_pressed(egui::Key::T),
+                    i.key_pressed(egui::Key::I),
+                )
+            });
+            if k_v { self.tool = Tool::Select; }
+            if k_a { self.tool = Tool::Arrow; }
+            if k_r { self.tool = Tool::Rect; }
+            if k_e { self.tool = Tool::Ellipse; }
+            if k_p { self.tool = Tool::Pen; }
+            if k_m { self.tool = Tool::Marker; }
+            if k_b { self.tool = Tool::Blur; }
+            if k_t { self.tool = Tool::Text; }
+            if k_i { self.tool = Tool::Pipette; }
+
+            // колесо мыши: толщина / размер текста
+            if scroll_y.abs() > 0.0 {
+                let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+                let over_toolbar = ctx.input(|i| i.pointer.hover_pos().map(|p| self.toolbar_rect.contains(p)).unwrap_or(false));
+                if !over_toolbar {
+                    let selected_text = self.selected.and_then(|i| self.shapes.get(i)).map(|s| matches!(s, Shape::Text { .. })).unwrap_or(false);
+                    if self.tool == Tool::Text || selected_text {
+                        self.text_scale = (self.text_scale * (1.0 + dir * 0.08)).clamp(0.4, 5.0);
+                        if let Some(idx) = self.selected {
+                            if let Some(Shape::Text { size, .. }) = self.shapes.get_mut(idx) {
+                                *size = (*size * (1.0 + dir * 0.08)).clamp(8.0, 220.0);
+                                self.dirty = true;
+                            }
+                        }
+                    } else {
+                        self.stroke_scale = (self.stroke_scale * (1.0 + dir * 0.08)).clamp(0.3, 6.0);
+                        if let Some(idx) = self.selected {
+                            if let Some(w) = self.shapes.get_mut(idx).and_then(|s| s.width_mut()) {
+                                *w = (*w * (1.0 + dir * 0.08)).clamp(1.0, 60.0);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let pressed = ctx.input(|i| i.pointer.primary_pressed());
         let released = ctx.input(|i| i.pointer.primary_released());
@@ -885,7 +1090,7 @@ impl Overlay {
         let text_pos = self.text.as_ref().map(|t| self.to_pts(t.at));
         let text_col = c32(self.color);
         if let (Some(t), Some(pos)) = (&mut self.text, text_pos) {
-            let font = annotate::text_size(self.base.height()) * self.text_scale / self.scale;
+            let font = t.size / self.scale;
             let mut commit = false;
             let mut cancel = false;
             egui::Area::new(egui::Id::new("rustshot-text"))
@@ -927,21 +1132,35 @@ impl Overlay {
                         });
                 });
             if cancel {
-                self.text = None;
-                self.dirty = true;
+                let t = self.text.take().unwrap();
+                // if editing existing text and cancelled, restore it
+                if let Some(idx) = t.original_index {
+                    let shape = Shape::Text { at: t.at, text: t.text, size: t.size, color: t.color };
+                    let idx = idx.min(self.shapes.len());
+                    self.shapes.insert(idx, shape);
+                    self.selected = Some(idx);
+                    self.dirty = true;
+                }
             } else if commit && self.text.is_some() {
                 let t = self.text.take().unwrap();
                 if !t.text.trim().is_empty() {
-                    self.shapes.push(Shape::Text {
-                        at: t.at,
-                        text: t.text,
-                        size: annotate::text_size(self.base.height()) * self.text_scale,
-                        color: self.color,
-                    });
-                    self.selected = Some(self.shapes.len() - 1);
+                    let shape = Shape::Text { at: t.at, text: t.text, size: t.size, color: t.color };
+                    if let Some(idx) = t.original_index {
+                        let idx = idx.min(self.shapes.len());
+                        self.shapes.insert(idx, shape);
+                        self.selected = Some(idx);
+                    } else {
+                        self.shapes.push(shape);
+                        self.selected = Some(self.shapes.len() - 1);
+                    }
                     self.redo.clear();
+                    self.dirty = true;
+                } else if let Some(idx) = t.original_index {
+                    // edited to empty => delete
+                    self.selected = None;
+                    let _ = idx;
+                    self.dirty = true;
                 }
-                self.dirty = true;
             }
         }
 
@@ -998,14 +1217,16 @@ impl Overlay {
             self.selected.is_some() || !matches!(self.tool, Tool::Select | Tool::Blur);
         let show_font = sel_text || self.tool == Tool::Text;
         let fm = self.focus_monitor_rect();
-        let default_pos = egui::pos2(fm.center().x, fm.max.y - 24.0);
-        let resp = egui::Area::new(egui::Id::new("rustshot-toolbar"))
+        let anchor = egui::pos2(fm.center().x, fm.max.y);
+        let target = anchor + self.toolbar_offset;
+        let area = egui::Area::new(egui::Id::new("rustshot-toolbar"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
-            .default_pos(default_pos)
+            .current_pos(target)
             .constrain(true)
             .interactable(true)
-            .movable(true)
+            .movable(true);
+        let resp = area
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(26, 26, 31))
@@ -1018,7 +1239,7 @@ impl Overlay {
 
 
 
-                            let tools: [(Tool, Icon); 8] = [
+                            let tools: [(Tool, Icon); 9] = [
                                 (Tool::Select, Icon::Select),
                                 (Tool::Arrow, Icon::Arrow),
                                 (Tool::Rect, Icon::Rect),
@@ -1027,6 +1248,7 @@ impl Overlay {
                                 (Tool::Marker, Icon::Marker),
                                 (Tool::Blur, Icon::Blur),
                                 (Tool::Text, Icon::Text),
+                                (Tool::Pipette, Icon::Pipette),
                             ];
                             for (tool, icon) in tools {
                                 if icon_button(ui, icon, tool.label(), true, self.tool == tool)
@@ -1174,34 +1396,26 @@ impl Overlay {
                     });
             });
 
-        let mut r = resp.response.rect;
-        // Ручное перетаскивание панели (надёжнее, чем Area::movable в этом оверлее).
-        let drag = resp.response.drag_delta();
-        if drag != egui::Vec2::ZERO {
-            r = r.translate(drag);
-            let screen = ctx.content_rect();
-            let mut shift = egui::vec2(0.0, 0.0);
-            if r.min.x < screen.min.x { shift.x = screen.min.x - r.min.x; }
-            if r.max.x > screen.max.x { shift.x = screen.max.x - r.max.x; }
-            if r.min.y < screen.min.y { shift.y = screen.min.y - r.min.y; }
-            if r.max.y > screen.max.y { shift.y = screen.max.y - r.max.y; }
-            if shift != egui::vec2(0.0, 0.0) { r = r.translate(shift); }
-            egui::Area::new(egui::Id::new("rustshot-toolbar"))
-                .order(egui::Order::Foreground)
-                .pivot(egui::Align2::LEFT_TOP)
-                .current_pos(r.left_top());
-            // Сохраняем через state Area: зададим pos на следующий кадр.
-            ctx.memory_mut(|m| {
-                let id = egui::Id::new("rustshot-toolbar");
-                // area state stores pos; easiest is to set via AreaState in newer egui APIs not exposed,
-                // so we keep our own pos by moving through a small hack: store in data.
-                m.data.insert_temp(id.with("pos"), r.left_top());
-            });
-        }
-        // Если есть сохранённая позиция — применим (через default_pos/current_pos ниже не получится,
-        // поэтому применяем через хак: рисуем панель с fixed_pos, если сохранено).
-        // NOTE: упрощённо — панель будет двигаться только в момент drag (без инерции), этого хватает.
+        let r = resp.response.rect;
         self.toolbar_rect = r;
+
+        // Перетаскивание: запоминаем смещение относительно монитора с курсором
+        if resp.response.drag_stopped() {
+            let bottom_center = egui::pos2(r.center().x, r.max.y);
+            self.toolbar_offset = bottom_center - anchor;
+            ctx.request_repaint();
+        }
+
+        // Двойной клик по тулбару — вернуть на дефолтную позицию
+        let dbl = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        if dbl {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if r.contains(pos) {
+                    self.toolbar_offset = egui::vec2(0.0, -24.0);
+                    ctx.request_repaint();
+                }
+            }
+        }
         action
     }
 
@@ -1495,6 +1709,16 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, col: egui::C
             ));
             painter.line_segment([m(-1.7, -0.8), m(-1.7, 4.8)], egui::Stroke::new(1.4, col));
             painter.line_segment([m(1.7, -0.8), m(1.7, 4.8)], egui::Stroke::new(1.4, col));
+        }
+        Icon::Pipette => {
+            // eyedropper-like icon
+            let body = egui::Rect::from_center_size(m(2.0, -2.0), egui::vec2(7.5, 7.5));
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([m(-1.5, 1.5), m(-7.0, 7.0)], stroke);
+            painter.line_segment([m(-7.0, 7.0), m(-4.5, 7.0)], stroke);
+            painter.line_segment([m(-7.0, 7.0), m(-7.0, 4.5)], stroke);
+            painter.line_segment([m(5.5, -5.5), m(7.5, -7.5)], stroke);
+            painter.line_segment([m(0.5, -5.5), m(5.5, -0.5)], egui::Stroke::new(1.2, col));
         }
         Icon::Close => {
             painter.line_segment([m(-5.0, -5.0), m(5.0, 5.0)], thick);

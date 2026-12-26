@@ -36,40 +36,13 @@ impl Pt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
-    Arrow {
-        a: Pt,
-        b: Pt,
-        color: Color,
-    },
-    Rect {
-        a: Pt,
-        b: Pt,
-        color: Color,
-    },
-    Ellipse {
-        a: Pt,
-        b: Pt,
-        color: Color,
-    },
-    Pen {
-        points: Vec<Pt>,
-        color: Color,
-    },
-    Marker {
-        a: Pt,
-        b: Pt,
-        color: Color,
-    },
-    Blur {
-        a: Pt,
-        b: Pt,
-    },
-    Text {
-        at: Pt,
-        text: String,
-        size: f32,
-        color: Color,
-    },
+    Arrow { a: Pt, b: Pt, color: Color, width: f32 },
+    Rect { a: Pt, b: Pt, color: Color, width: f32 },
+    Ellipse { a: Pt, b: Pt, color: Color, width: f32 },
+    Pen { points: Vec<Pt>, color: Color, width: f32 },
+    Marker { a: Pt, b: Pt, color: Color, width: f32 },
+    Blur { a: Pt, b: Pt },
+    Text { at: Pt, text: String, size: f32, color: Color },
 }
 
 impl Shape {
@@ -176,11 +149,26 @@ impl Shape {
             other => other.hit(p, tol),
         }
     }
+
+    /// Ширина линии для фигур с обводкой.
+    pub fn width_mut(&mut self) -> Option<&mut f32> {
+        match self {
+            Shape::Arrow { width, .. }
+            | Shape::Rect { width, .. }
+            | Shape::Ellipse { width, .. }
+            | Shape::Pen { width, .. }
+            | Shape::Marker { width, .. } => Some(width),
+            Shape::Blur { .. } | Shape::Text { .. } => None,
+        }
+    }
 }
 
-/// Ширина штриха для картинки такого размера.
+pub fn stroke_width_for(img_h: u32, scale: f32) -> f32 {
+    (img_h as f32 / 320.0 * scale).clamp(1.0, 40.0)
+}
+
 pub fn stroke_width(img_h: u32) -> f32 {
-    (img_h as f32 / 320.0).clamp(3.0, 9.0)
+    stroke_width_for(img_h, 1.0)
 }
 
 pub fn text_size(img_h: u32) -> f32 {
@@ -576,19 +564,28 @@ fn draw_text(
 }
 
 /// Собирает итоговую картинку: база + все аннотации по порядку.
-pub fn render(base: &RgbaImage, shapes: &[Shape]) -> RgbaImage {
-    let mut img = base.clone();
+
+fn crop_rgba(img: &RgbaImage, x: f32, y: f32, w: f32, h: f32) -> RgbaImage {
+    let x0 = x.round().clamp(0.0, img.width() as f32) as u32;
+    let y0 = y.round().clamp(0.0, img.height() as f32) as u32;
+    let x1 = (x + w).round().clamp(0.0, img.width() as f32) as u32;
+    let y1 = (y + h).round().clamp(0.0, img.height() as f32) as u32;
+    let (cw, ch) = (x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1));
+    image::imageops::crop_imm(img, x0, y0, cw, ch).to_image()
+}
+
+fn render_shapes(img: &mut RgbaImage, shapes: &[Shape], ox: f32, oy: f32) {
     let w = img.width();
     let h = img.height();
-    let sw = stroke_width(h);
     let font = load_font();
+    let shift = |p: Pt| Pt::new(p.x - ox, p.y - oy);
 
+    // Размытие сначала, чтобы все остальные элементы рисовались поверх.
     for shape in shapes {
-        // Размытие и плашка маркера меняют пиксели напрямую, остальное — рисуется поверх.
         match shape {
-            Shape::Blur { a, b } => blur_region(&mut img, *a, *b),
-            Shape::Marker { a, b, color } => {
-                fill_rect(img.as_mut(), w, h, *a, *b, with_alpha(*color, 90));
+            Shape::Blur { a, b } => blur_region(img, shift(*a), shift(*b)),
+            Shape::Marker { a, b, color, .. } => {
+                fill_rect(img.as_mut(), w, h, shift(*a), shift(*b), with_alpha(*color, 90));
             }
             _ => {}
         }
@@ -596,48 +593,54 @@ pub fn render(base: &RgbaImage, shapes: &[Shape]) -> RgbaImage {
 
     for shape in shapes {
         match shape {
-            Shape::Arrow { a, b, color } => arrow(img.as_mut(), w, h, *a, *b, sw, *color),
-            Shape::Rect { a, b, color } => rect_outline(img.as_mut(), w, h, *a, *b, sw, *color),
-            Shape::Ellipse { a, b, color } => {
-                ellipse_outline(img.as_mut(), w, h, *a, *b, sw, *color)
+            Shape::Arrow { a, b, color, width } => {
+                arrow(img.as_mut(), w, h, shift(*a), shift(*b), *width, *color)
             }
-            Shape::Pen { points, color } => polyline(img.as_mut(), w, h, points, sw, *color),
-            Shape::Text {
-                at,
-                text,
-                size,
-                color,
-            } => {
+            Shape::Rect { a, b, color, width } => {
+                rect_outline(img.as_mut(), w, h, shift(*a), shift(*b), *width, *color)
+            }
+            Shape::Ellipse { a, b, color, width } => {
+                ellipse_outline(img.as_mut(), w, h, shift(*a), shift(*b), *width, *color)
+            }
+            Shape::Pen { points, color, width } => {
+                let pts: Vec<Pt> = points.iter().map(|p| shift(*p)).collect();
+                polyline(img.as_mut(), w, h, &pts, *width, *color);
+            }
+            Shape::Text { at, text, size, color } => {
                 if let Some(f) = font.as_ref() {
-                    draw_text(img.as_mut(), w, h, f, *at, text, *size, *color);
+                    draw_text(img.as_mut(), w, h, f, shift(*at), text, *size, *color);
                 }
             }
-            Shape::Marker { a, b, color } => {
-                // обводка плашки, чтобы читалась на светлом
+            // Прозрачный цветовой блок уже нанесён на пиксели, но добавим
+            // тонкую рамку того же цвета, чтобы границы было видно.
+            Shape::Marker { a, b, color, width } => {
                 rect_outline(
                     img.as_mut(),
                     w,
                     h,
-                    *a,
-                    *b,
-                    sw * 0.7,
+                    shift(*a),
+                    shift(*b),
+                    (*width * 0.7).max(1.0),
                     with_alpha(shade(*color, 0.65), 120),
                 );
             }
             Shape::Blur { .. } => {}
         }
     }
+}
 
+/// Рисует все аннотации поверх картинки (копия).
+pub fn render(base: &RgbaImage, shapes: &[Shape]) -> RgbaImage {
+    let mut img = base.clone();
+    render_shapes(&mut img, shapes, 0.0, 0.0);
     img
 }
 
-/// Кроп выделенной области из готовой картинки.
-pub fn crop(img: &RgbaImage, x: f32, y: f32, w: f32, h: f32) -> RgbaImage {
-    let x0 = x.round().clamp(0.0, img.width() as f32) as u32;
-    let y0 = y.round().clamp(0.0, img.height() as f32) as u32;
-    let x1 = (x + w).round().clamp(0.0, img.width() as f32) as u32;
-    let y1 = (y + h).round().clamp(0.0, img.height() as f32) as u32;
-    let cw = x1.saturating_sub(x0).max(1);
-    let ch = y1.saturating_sub(y0).max(1);
-    image::imageops::crop_imm(img, x0, y0, cw, ch).to_image()
+/// Рендерит только выбранную область (быстрее полного виртуального экрана).
+pub fn render_crop(base: &RgbaImage, shapes: &[Shape], x: f32, y: f32, cw: f32, ch: f32) -> RgbaImage {
+    let mut img = crop_rgba(base, x, y, cw, ch);
+    let ox = x.round().clamp(0.0, base.width() as f32);
+    let oy = y.round().clamp(0.0, base.height() as f32);
+    render_shapes(&mut img, shapes, ox, oy);
+    img
 }
